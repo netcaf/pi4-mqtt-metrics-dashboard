@@ -29,6 +29,10 @@ architecturally identical to a "real" IoT setup — a physical sensor (e.g. a
 BME280) can be dropped in later by only changing the publisher script; the
 broker, dashboard, and everything downstream stays the same.
 
+## Screenshot
+
+![Node-RED dashboard showing four live gauges (CPU temperature, CPU load, memory, disk) and a CPU temperature history line chart](docs/screenshots/dashboard.png)
+
 ## Architecture
 
 ```mermaid
