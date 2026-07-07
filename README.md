@@ -45,6 +45,33 @@ flowchart LR
     B <-- "publish / subscribe<br/>(manual testing)" --> Phone
 ```
 
+Three independent OS processes, each supervised by its own systemd unit,
+talking to each other only through the broker:
+
+```mermaid
+flowchart TB
+    subgraph systemd["systemd (boot order via After=/Requires=)"]
+        direction LR
+        S1["mosquitto.service"] --> S2["pi-metrics-publisher.service"]
+        S1 --> S3["node-red.service"]
+    end
+```
+
+Nothing in this graph talks directly to anything else outside of MQTT —
+the publisher never imports Node-RED, and Node-RED never imports the
+publisher. That indirection through the broker is the actual point of the
+exercise (see [Design decisions](#design-decisions--mqtt-concepts-in-practice)
+below).
+
+## Module breakdown
+
+| Module | Technology | Responsibility | Why this, not something else |
+|---|---|---|---|
+| **Broker** | Mosquitto 2.1 | Central message router. Accepts connections, matches topic subscriptions, forwards/retains messages. Has zero knowledge of what a "CPU temperature" is — it only ever sees topic strings and byte payloads. | Reference MQTT implementation, ships in the Arch repos, trivial resource footprint (~2MB RSS) |
+| **Publisher** (`collector/`) | Python 3, `paho-mqtt`, `psutil` | Reads real host state (thermal zone, load average, memory, disk) every `POLL_INTERVAL` seconds and publishes each metric to its own topic, plus a combined JSON topic. | `psutil`/`/sys/class/thermal` need no extra hardware or drivers; `paho-mqtt` is the de-facto reference client library used in most MQTT tutorials and production code alike |
+| **Visualization** (`node-red/`) | Node-RED + `@flowfuse/node-red-dashboard` (Dashboard 2.0) | Subscribes to `pi4/metrics/#`, maps payloads onto gauges and a time-series chart, serves the dashboard over HTTP/WebSocket. | The flow graph makes "subscribe → transform → render" inspectable and extensible without writing any frontend code; Dashboard 2.0 (not the deprecated `node-red-dashboard`) is the maintained option going forward |
+| **Process supervision** | systemd | Starts the broker before its dependents (`Requires=`/`After=`), restarts the publisher on failure, survives reboots. | Native to the OS — no extra runtime (e.g. supervisord, pm2) needed |
+
 ## Repository layout
 
 ```
@@ -76,6 +103,68 @@ flowchart LR
 Messages are retained so a new subscriber (e.g. the iPhone app, or Node-RED
 after a restart) immediately sees the last known value instead of waiting for
 the next publish cycle.
+
+## Design decisions & MQTT concepts in practice
+
+This section is the "why", for anyone using the project to actually learn
+the protocol rather than just run it.
+
+**QoS 0, deliberately.** All publishes use QoS 0 (at-most-once, fire and
+forget). For telemetry that repeats every 5 seconds, losing an occasional
+sample is invisible — the next one is seconds away — so paying for QoS 1's
+PUBACK round trip (or QoS 2's four-packet handshake) buys nothing here. QoS
+1 would start to matter for anything that represents a *transition* rather
+than a *state* (e.g. "a button was pressed"), where a dropped message is a
+lost event, not just a stale reading.
+
+**`retain=true` solves the late-joiner problem.** Without it, a client that
+subscribes to `pi4/metrics/cpu_temp` sees nothing until the next publish —
+up to 5 seconds of a blank dashboard, or a phone app that looks broken on
+first connect. With retain, the broker hands the subscriber the last known
+value immediately on subscribe, before any new publish happens. This is
+exactly what made the iPhone app show data the instant you subscribed in
+testing, instead of needing to wait.
+
+**Topic hierarchy is a convention, not something the broker enforces.**
+`pi4/metrics/<metric>` was chosen so the namespace can grow without
+redesigning anything: a second Pi becomes `pi5/metrics/...`, and command/
+control messages (not implemented here) would live in a sibling branch like
+`pi4/commands/<target>`, subscribed to with `pi4/metrics/#` or
+`+/metrics/cpu_temp` across all Pis using MQTT's `+`/`#` wildcards.
+
+**The broker is the whole point.** The publisher script has no idea Node-RED
+or an iPhone exist; it just publishes into the broker and moves on. Node-RED
+and the phone don't know about each other either. That mutual ignorance is
+what makes the system easy to extend later — plugging in InfluxDB is "one
+more subscriber," not a change to the publisher. Below is what that
+decoupling looks like on the wire:
+
+```mermaid
+sequenceDiagram
+    participant P as Publisher (systemd)
+    participant B as Mosquitto Broker
+    participant N as Node-RED Dashboard
+    participant PH as iPhone (MQTT app)
+
+    loop every 5s
+        P->>B: PUBLISH pi4/metrics/cpu_temp (QoS 0, retain=true)
+        B-->>N: forward (subscribed to pi4/metrics/#)
+    end
+
+    Note over PH,B: Phone subscribes late, mid-stream
+    PH->>B: SUBSCRIBE pi4/metrics/#
+    B-->>PH: last retained value, delivered immediately
+
+    PH->>B: PUBLISH test/hello (manual test)
+    Note over B,P: Publisher never sees this —<br/>it isn't subscribed to test/hello
+```
+
+**Process supervision mirrors the message dependency graph.** Both
+`pi-metrics-publisher.service` and `node-red.service` declare
+`Requires=mosquitto.service` and `After=network-online.target`, so systemd
+always brings the broker up first on boot; `Restart=on-failure` on the
+publisher means a transient broker restart doesn't leave metrics
+permanently stalled.
 
 ## Setup
 
@@ -145,6 +234,44 @@ the internet. Natural next steps if you want to harden it:
   `mosquitto.conf`
 - Enable TLS on the listener
 - Restrict topics per user with an ACL file
+
+## Engineering notes: debugging Dashboard 2.0
+
+`node-red/flows.json` targets `@flowfuse/node-red-dashboard` ("Dashboard
+2.0"), which replaced the older `node-red-dashboard` and quietly changed the
+config schema. None of these fail loudly with a schema error — they fail at
+runtime with a generic stack trace — which made them worth writing down:
+
+- **Config-node hierarchy.** Dashboard 2.0 widgets resolve through a chain:
+  `ui-theme → ui-base → ui-page → ui-group → widget`. The `ui-base` node
+  needs its own `path` (the dashboard's mount point, e.g. `/dashboard`)
+  *separately* from each `ui-page`'s `path`. Omitting it on `ui-base`
+  produced `TypeError: path must be a string...` immediately followed by
+  `Error: Circular config node dependency detected: page1` — a misleading
+  second error that was really just fallout from the first node failing to
+  initialize.
+- **Gauges use `segments`, not `colors`/`seg1`/`seg2`.** The old
+  Dashboard 1.0 gauge schema (`colors: [...]`, `seg1`, `seg2`) is silently
+  ignored by Dashboard 2.0's `ui-gauge`, which instead expects
+  `segments: [{color, from}, ...]`. Using the old fields doesn't error at
+  deploy time — it crashes at runtime with
+  `Cannot read properties of undefined (reading 'forEach')` on every
+  incoming message.
+- **Charts need an explicit value mapping.** `ui-chart` expects
+  `yAxisProperty: "payload"` and `yAxisPropertyType: "msg"` to know it should
+  plot `msg.payload` directly. Without them it defaults to treating the
+  payload as an object and looking for a named key on it — a plain number
+  has no such key, so every point silently evaluates to nothing, the chart
+  renders with zero data, and the y-axis is stuck at the default empty range
+  (`0`–`1`). Nothing in the log indicates this; the fix was found by reading
+  the installed node's source in `node_modules/@flowfuse/node-red-dashboard`
+  rather than the docs.
+
+The general lesson: when an npm package major-version-bumps a *config node
+schema* rather than an API, old example flows found online (or generated
+from memory of the older API) will load without error and then do nothing —
+worth checking the installed node's own `defaults` object in its `.html`/`.js`
+source when a widget renders empty.
 
 ## Possible extensions
 
