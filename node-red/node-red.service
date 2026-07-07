@@ -1,0 +1,16 @@
+[Unit]
+Description=Node-RED dashboard for the Pi4 MQTT metrics project
+After=network-online.target mosquitto.service
+Wants=network-online.target
+Requires=mosquitto.service
+
+[Service]
+Type=simple
+ExecStart=/home/pi/.npm-global/bin/node-red --userDir /home/pi/mqtt_pi4/node-red
+Restart=on-failure
+RestartSec=5
+User=pi
+Environment=PATH=/home/pi/.npm-global/bin:/usr/local/bin:/usr/bin:/bin
+
+[Install]
+WantedBy=multi-user.target

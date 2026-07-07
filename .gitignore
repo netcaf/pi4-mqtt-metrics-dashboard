@@ -1,0 +1,16 @@
+# Local tooling config
+.claude/
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+
+# Node-RED runtime state (regenerated on first run / npm install)
+node-red/node_modules/
+node-red/.config.*.json
+node-red/.config.*.json.backup
+node-red/lib/
+node-red/settings.js
+node-red/flows_cred.json
+node-red/*.log
