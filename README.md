@@ -166,9 +166,27 @@ always brings the broker up first on boot; `Restart=on-failure` on the
 publisher means a transient broker restart doesn't leave metrics
 permanently stalled.
 
-## Setup
+## Tested environment
 
-Tested on Raspberry Pi 4, Arch Linux ARM (`aarch64`).
+| Component | Version |
+|---|---|
+| Hardware | Raspberry Pi 4 |
+| OS | Arch Linux ARM, `aarch64`, kernel `7.0.9-1-aarch64-ARCH` |
+| Mosquitto | 2.1.2 |
+| Python | 3.14.5 |
+| `paho-mqtt` | 1.6.1 |
+| `psutil` | 7.2.2 |
+| Node.js | v24.14.1 |
+| npm | 11.14.1 |
+| Node-RED | v5.0.1 |
+| `@flowfuse/node-red-dashboard` | 1.30.2 |
+
+`collector/requirements.txt` and `node-red/package.json` pin these exact
+versions; newer minor/patch releases will very likely work but haven't been
+verified against this flow, especially given the Dashboard 2.0 config-node
+schema fragility documented [below](#engineering-notes-debugging-dashboard-20).
+
+## Setup
 
 ### 1. Broker
 
